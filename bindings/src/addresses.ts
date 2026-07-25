@@ -38,6 +38,15 @@ export function loadContractAddresses(
     muxPermissions:
       process.env[`${envPrefix}_MUX_PERMISSIONS_ID`] ||
       networkConfig.muxPermissions,
+    muxWalletRegistry:
+      process.env[`${envPrefix}_MUX_WALLET_REGISTRY_ID`] ||
+      networkConfig.muxWalletRegistry,
+    muxPolicy:
+      process.env[`${envPrefix}_MUX_POLICY_ID`] || networkConfig.muxPolicy || "",
+    muxAccountFactory:
+      process.env[`${envPrefix}_MUX_ACCOUNT_FACTORY_ID`] || networkConfig.muxAccountFactory || "",
+    muxRegistry:
+      process.env[`${envPrefix}_MUX_REGISTRY_ID`] || networkConfig.muxRegistry || "",
   };
 
   return addresses;
@@ -64,6 +73,9 @@ export function validateAddresses(
   }
   if (!addresses.muxPermissions) {
     missing.push("muxPermissions");
+  }
+  if (!addresses.muxWalletRegistry) {
+    missing.push("muxWalletRegistry");
   }
 
   if (missing.length > 0) {

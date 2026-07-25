@@ -59,12 +59,6 @@ The window expires when `env.ledger().sequence() >= reset_ledger`. At that point
 - Fails with `InvalidAmount` if `amount <= 0`.
 - Fails with `LimitNotFound` if no limit is configured for `wallet`.
 
-### `reset_daily_counter(wallet)` — admin only
-
-- Explicitly clears `spent` to `0` and advances `reset_ledger` by one full `day_ledgers` window from the current ledger.
-- Intended for emergency resets or administrative corrections.
-- Fails with `LimitNotFound` if no limit is configured for `wallet`.
-- Emits a `ctr_rst` event.
 
 ## Reset Semantics
 
@@ -74,9 +68,8 @@ There are two reset paths:
 |---|---|---|---|
 | Auto-reset | `record_spend` called after window elapsed | Wallet (on next spend) | Yes |
 | View reset | `get_daily_limit` called after window elapsed | Anyone | No |
-| Explicit reset | `reset_daily_counter` called | Admin | Yes |
 
-The auto-reset and explicit reset both advance `reset_ledger` by exactly `day_ledgers` from the current ledger sequence, starting a fresh window.
+The auto-reset advances `reset_ledger` by exactly `day_ledgers` from the current ledger sequence, starting a fresh window.
 
 ## Error Codes
 
@@ -99,15 +92,32 @@ All state-mutating operations emit a structured event with topics `[mux_pol, act
 | `init` | `initialize` | admin address |
 | `lmt_set` | `set_daily_limit` | `(wallet, limit, day_ledgers)` |
 | `spent` | `record_spend` | `(wallet, amount)` |
-| `ctr_rst` | `reset_daily_counter` | wallet address |
 
 ## Storage TTL
 
 Instance storage TTL is extended on every write (`TTL_THRESHOLD = 17 280`, `TTL_EXTEND_TO = 518 400` ledgers ≈ 30 days). Deployers should run a keeper job to extend TTL proactively; see [storage-griefing.md](storage-griefing.md).
 
+## Authorization Requirements
+
+Every state-mutating function in `mux-policy` is gated by a specific authorization check:
+
+| Function | Auth check | Who can call |
+|---|---|---|
+| `initialize` | `admin.require_auth()` | Deployer (once) |
+| `set_daily_limit` | `require_admin()` → `admin.require_auth()` | Admin only |
+| `record_spend` | `wallet.require_auth()` | The wallet itself only |
+| `reset_daily_counter` | `require_admin()` → `admin.require_auth()` | Admin only |
+| `upgrade` | `require_admin()` → `admin.require_auth()` | Admin only |
+
+Key invariants:
+- **Wallet-only spend recording:** `record_spend` requires the wallet address to authorize the call. A third party (e.g. another wallet, a relayer, or the admin) cannot debit a wallet's allowance. This prevents unauthorized spending even if the admin is compromised.
+- **Admin-only limit configuration:** Only the admin set at initialization can create or modify daily limits. The wallet cannot self-escalate its own limit.
+- **No cross-wallet debit:** Wallet A's `record_spend` call cannot affect wallet B's `DailyLimit` record. Each wallet's limit is stored under `DataKey::WalletLimit(Address)` — a unique key per wallet.
+- **Read-only queries are unauthenticated:** `get_daily_limit` requires no authorization; anyone can query a wallet's current limit and spent amount.
+
 ## Security Considerations
 
-- Only the admin can configure limits and explicitly reset counters.
+- Only the admin can configure limits.
 - `record_spend` requires the wallet to authorize the call, preventing third parties from debiting a wallet's allowance.
 - Arithmetic overflow in `spent + amount` is caught via `checked_add` and returns `LimitExceeded`.
 - Persistent storage is used for `WalletLimit` records so they survive instance TTL expiry.

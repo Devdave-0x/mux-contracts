@@ -4,6 +4,18 @@
  * Allows an owner to grant or revoke scoped permissions to a delegate
  * address. Delegates act on behalf of owners only within the granted
  * permission set.
+ *
+ * Each owner may register up to 128 delegates. Each delegate may hold up to
+ * 64 permissions. All state-mutating operations require owner authorization
+ * and emit an audit event under the `mux_dlg` contract tag.
+ *
+ * # `no_std` Constraints
+ *
+ * This crate is `#![no_std]` and does not use `extern crate alloc`.
+ * All data structures use Soroban SDK types backed by the Soroban host.
+ *
+ * Error codes 6001–6004 are stable ABI — coordinate changes with a registry
+ * version bump.
  */
 
 #![no_std]
@@ -25,6 +37,9 @@ const TTL_EXTEND_TO: u32 = 518_400;
 /// Maximum permissions that can be granted to a single delegate.
 const MAX_DELEGATE_PERMS: u32 = 64;
 
+/// Maximum delegates an owner can register (storage griefing guard).
+const MAX_DELEGATES_PER_OWNER: u32 = 128;
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 // Issue #83: Store delegate permissions map.
@@ -43,9 +58,14 @@ pub enum DataKey {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum MuxDelegationError {
-    NotADelegate = 1,
-    TooManyPermissions = 2,
-    EmptyPermissions = 3,
+    /// No grant exists for the given (owner, delegate) pair.
+    NotADelegate = 6001,
+    /// The permission list exceeds the 64-entry cap enforced at grant time.
+    TooManyPermissions = 6002,
+    /// The permission list is empty; at least one permission must be specified.
+    EmptyPermissions = 6003,
+    /// The owner already has 128 delegates registered (storage-griefing guard).
+    TooManyDelegates = 6004,
 }
 
 // ── Contract ──────────────────────────────────────────────────────────────────
@@ -55,9 +75,15 @@ pub struct MuxDelegation;
 
 #[contractimpl]
 impl MuxDelegation {
-    // Issue #81: Add grant_delegate function.
-    /// Grant a set of permissions from `owner` to `delegate`.
-    /// The owner must authorize this call. Overwrites any prior grant.
+    /// Grant `permissions` from `owner` to `delegate`. Requires `owner` auth.
+    ///
+    /// If a prior grant exists for the same `(owner, delegate)` pair it is
+    /// fully replaced — there is no append mode. Emits `dlg_grant` on success.
+    ///
+    /// # Errors
+    /// - [`MuxDelegationError::EmptyPermissions`] — `permissions` is empty.
+    /// - [`MuxDelegationError::TooManyPermissions`] — more than 64 entries.
+    /// - [`MuxDelegationError::TooManyDelegates`] — owner already has 128 delegates.
     pub fn grant_delegate(
         env: Env,
         owner: Address,
@@ -86,6 +112,9 @@ impl MuxDelegation {
             .get(&DataKey::OwnerDelegates(owner.clone()))
             .unwrap_or_else(|| Vec::new(&env));
         if !delegates.contains(&delegate) {
+            if delegates.len() >= MAX_DELEGATES_PER_OWNER {
+                return Err(MuxDelegationError::TooManyDelegates);
+            }
             delegates.push_back(delegate.clone());
             env.storage()
                 .persistent()
@@ -97,8 +126,13 @@ impl MuxDelegation {
         Ok(())
     }
 
-    // Issue #82: Add revoke_delegate function.
-    /// Revoke all delegated permissions from `delegate` granted by `owner`.
+    /// Revoke all permissions granted by `owner` to `delegate`. Requires `owner` auth.
+    ///
+    /// Removes the permission set and removes the delegate from the owner's
+    /// delegate list. Emits `dlg_rev` on success.
+    ///
+    /// # Errors
+    /// - [`MuxDelegationError::NotADelegate`] — no grant exists for the pair.
     pub fn revoke_delegate(
         env: Env,
         owner: Address,
@@ -133,6 +167,8 @@ impl MuxDelegation {
     }
 
     /// Return the permissions granted by `owner` to `delegate`.
+    ///
+    /// Returns an empty list if no grant exists for the pair.
     pub fn get_delegate_permissions(env: Env, owner: Address, delegate: Address) -> Vec<Symbol> {
         env.storage()
             .persistent()
@@ -140,7 +176,7 @@ impl MuxDelegation {
             .unwrap_or_else(|| Vec::new(&env))
     }
 
-    /// Check whether `delegate` holds a specific permission from `owner`.
+    /// Return `true` if `owner` has granted `permission` to `delegate`.
     pub fn is_delegate(env: Env, owner: Address, delegate: Address, permission: Symbol) -> bool {
         let perms: Vec<Symbol> = env
             .storage()
@@ -150,7 +186,7 @@ impl MuxDelegation {
         perms.contains(&permission)
     }
 
-    /// Return all delegates registered under `owner`.
+    /// Return all delegates registered under `owner`, or an empty list if none.
     pub fn get_delegates(env: Env, owner: Address) -> Vec<Address> {
         env.storage()
             .persistent()
@@ -173,8 +209,21 @@ mod tests {
     use soroban_sdk::{
         symbol_short,
         testutils::{Address as _, Events},
-        vec, Env,
+        vec, Env, FromVal,
     };
+
+    fn topic_action(
+        env: &Env,
+        events: &soroban_sdk::Vec<(
+            soroban_sdk::Address,
+            soroban_sdk::Vec<soroban_sdk::Val>,
+            soroban_sdk::Val,
+        )>,
+        idx: u32,
+    ) -> soroban_sdk::Symbol {
+        let (_, topics, _) = events.get(idx).unwrap();
+        soroban_sdk::Symbol::from_val(env, &topics.get(1).unwrap())
+    }
 
     fn setup() -> (Env, MuxDelegationClient<'static>) {
         let env = Env::default();
@@ -249,6 +298,32 @@ mod tests {
     }
 
     #[test]
+    fn test_grant_too_many_permissions_fails() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let mut perms: Vec<Symbol> = Vec::new(&env);
+        for _ in 0..=MAX_DELEGATE_PERMS {
+            perms.push_back(symbol_short!("x"));
+        }
+        let result = client.try_grant_delegate(&owner, &delegate, &perms);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_grant_too_many_delegates_fails() {
+        let (env, client) = setup();
+        env.budget().reset_unlimited();
+        let owner = Address::generate(&env);
+        let perms = vec![&env, symbol_short!("read")];
+        for _ in 0..MAX_DELEGATES_PER_OWNER {
+            client.grant_delegate(&owner, &Address::generate(&env), &perms);
+        }
+        let result = client.try_grant_delegate(&owner, &Address::generate(&env), &perms);
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn test_get_delegates_tracks_all_delegates() {
         let (env, client) = setup();
         let owner = Address::generate(&env);
@@ -280,6 +355,117 @@ mod tests {
         assert_eq!(client.get_delegates(&owner).len(), 0);
     }
 
+    // ── get_delegates enumeration ─────────────────────────────────────────────
+
+    #[test]
+    fn test_get_delegates_empty_for_unknown_owner() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let delegates = client.get_delegates(&owner);
+        assert_eq!(delegates.len(), 0);
+    }
+
+    #[test]
+    fn test_get_delegates_preserves_grant_order() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let d0 = Address::generate(&env);
+        let d1 = Address::generate(&env);
+        let d2 = Address::generate(&env);
+        let perms = vec![&env, symbol_short!("read")];
+
+        client.grant_delegate(&owner, &d0, &perms);
+        client.grant_delegate(&owner, &d1, &perms);
+        client.grant_delegate(&owner, &d2, &perms);
+
+        let delegates = client.get_delegates(&owner);
+        assert_eq!(delegates.len(), 3);
+        assert_eq!(delegates.get(0).unwrap(), d0);
+        assert_eq!(delegates.get(1).unwrap(), d1);
+        assert_eq!(delegates.get(2).unwrap(), d2);
+    }
+
+    #[test]
+    fn test_get_delegates_isolated_per_owner() {
+        let (env, client) = setup();
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+        let delegate_a = Address::generate(&env);
+        let delegate_b = Address::generate(&env);
+        let perms = vec![&env, symbol_short!("read")];
+
+        client.grant_delegate(&owner_a, &delegate_a, &perms);
+        client.grant_delegate(&owner_b, &delegate_b, &perms);
+
+        let list_a = client.get_delegates(&owner_a);
+        let list_b = client.get_delegates(&owner_b);
+        assert_eq!(list_a.len(), 1);
+        assert_eq!(list_b.len(), 1);
+        assert_eq!(list_a.get(0).unwrap(), delegate_a);
+        assert_eq!(list_b.get(0).unwrap(), delegate_b);
+        assert!(!list_a.contains(&delegate_b));
+        assert!(!list_b.contains(&delegate_a));
+    }
+
+    #[test]
+    fn test_get_delegates_regrant_does_not_duplicate() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let perm_a = symbol_short!("read");
+        let perm_b = symbol_short!("write");
+
+        client.grant_delegate(&owner, &delegate, &vec![&env, perm_a]);
+        client.grant_delegate(&owner, &delegate, &vec![&env, perm_b]);
+
+        let delegates = client.get_delegates(&owner);
+        assert_eq!(delegates.len(), 1);
+        assert_eq!(delegates.get(0).unwrap(), delegate);
+    }
+
+    #[test]
+    fn test_get_delegates_after_middle_revoke() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let d0 = Address::generate(&env);
+        let d1 = Address::generate(&env);
+        let d2 = Address::generate(&env);
+        let perms = vec![&env, symbol_short!("read")];
+
+        client.grant_delegate(&owner, &d0, &perms);
+        client.grant_delegate(&owner, &d1, &perms);
+        client.grant_delegate(&owner, &d2, &perms);
+
+        client.revoke_delegate(&owner, &d1);
+
+        let delegates = client.get_delegates(&owner);
+        assert_eq!(delegates.len(), 2);
+        assert!(delegates.contains(&d0));
+        assert!(!delegates.contains(&d1));
+        assert!(delegates.contains(&d2));
+    }
+
+    #[test]
+    fn test_get_delegates_enumerates_up_to_cap() {
+        let (env, client) = setup();
+        env.budget().reset_unlimited();
+        let owner = Address::generate(&env);
+        let perms = vec![&env, symbol_short!("read")];
+        let mut expected: Vec<Address> = Vec::new(&env);
+
+        for _ in 0..MAX_DELEGATES_PER_OWNER {
+            let d = Address::generate(&env);
+            client.grant_delegate(&owner, &d, &perms);
+            expected.push_back(d);
+        }
+
+        let delegates = client.get_delegates(&owner);
+        assert_eq!(delegates.len(), MAX_DELEGATES_PER_OWNER);
+        for i in 0..MAX_DELEGATES_PER_OWNER {
+            assert_eq!(delegates.get(i).unwrap(), expected.get(i).unwrap());
+        }
+    }
+
     #[test]
     fn test_grant_overwrites_prior_permissions() {
         let (env, client) = setup();
@@ -297,6 +483,97 @@ mod tests {
     }
 
     #[test]
+    fn test_grant_overwrite_updates_is_delegate_checks() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let perm_a = symbol_short!("read");
+        let perm_b = symbol_short!("write");
+
+        client.grant_delegate(&owner, &delegate, &vec![&env, perm_a.clone()]);
+        assert!(client.is_delegate(&owner, &delegate, &perm_a));
+        assert!(!client.is_delegate(&owner, &delegate, &perm_b));
+
+        client.grant_delegate(&owner, &delegate, &vec![&env, perm_b.clone()]);
+        assert!(!client.is_delegate(&owner, &delegate, &perm_a));
+        assert!(client.is_delegate(&owner, &delegate, &perm_b));
+    }
+
+    #[test]
+    fn test_grant_overwrite_does_not_duplicate_owner_delegates() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+
+        client.grant_delegate(&owner, &delegate, &vec![&env, symbol_short!("read")]);
+        client.grant_delegate(&owner, &delegate, &vec![&env, symbol_short!("write")]);
+        client.grant_delegate(
+            &owner,
+            &delegate,
+            &vec![&env, symbol_short!("swap"), symbol_short!("vote")],
+        );
+
+        let delegates = client.get_delegates(&owner);
+        assert_eq!(delegates.len(), 1);
+        assert!(delegates.contains(&delegate));
+    }
+
+    #[test]
+    fn test_grant_overwrite_replaces_full_permission_set() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let old_a = symbol_short!("read");
+        let old_b = symbol_short!("write");
+        let new_a = symbol_short!("swap");
+        let new_b = symbol_short!("vote");
+
+        client.grant_delegate(&owner, &delegate, &vec![&env, old_a.clone(), old_b.clone()]);
+        client.grant_delegate(&owner, &delegate, &vec![&env, new_a.clone(), new_b.clone()]);
+
+        let stored = client.get_delegate_permissions(&owner, &delegate);
+        assert_eq!(stored.len(), 2);
+        assert!(!stored.contains(&old_a));
+        assert!(!stored.contains(&old_b));
+        assert!(stored.contains(&new_a));
+        assert!(stored.contains(&new_b));
+    }
+
+    #[test]
+    fn test_grant_overwrite_with_empty_permissions_fails() {
+        let (env, client) = setup();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+
+        client.grant_delegate(&owner, &delegate, &vec![&env, symbol_short!("read")]);
+        let result = client.try_grant_delegate(&owner, &delegate, &Vec::new(&env));
+        assert_eq!(result, Err(Ok(MuxDelegationError::EmptyPermissions)));
+
+        // Prior grant must remain intact after the rejected overwrite.
+        assert!(client.is_delegate(&owner, &delegate, &symbol_short!("read")));
+    }
+
+    #[test]
+    fn test_error_code_not_a_delegate() {
+        assert_eq!(MuxDelegationError::NotADelegate as u32, 6001);
+    }
+
+    #[test]
+    fn test_error_code_too_many_permissions() {
+        assert_eq!(MuxDelegationError::TooManyPermissions as u32, 6002);
+    }
+
+    #[test]
+    fn test_error_code_empty_permissions() {
+        assert_eq!(MuxDelegationError::EmptyPermissions as u32, 6003);
+    }
+
+    #[test]
+    fn test_error_code_too_many_delegates() {
+        assert_eq!(MuxDelegationError::TooManyDelegates as u32, 6004);
+    }
+
+    #[test]
     fn test_grant_emits_event() {
         let (env, client) = setup();
         let owner = Address::generate(&env);
@@ -306,7 +583,8 @@ mod tests {
         client.grant_delegate(&owner, &delegate, &perms);
 
         let events = env.events().all();
-        assert!(!events.is_empty());
+        assert_eq!(events.len(), 1);
+        assert_eq!(topic_action(&env, &events, 0), symbol_short!("dlg_grant"));
     }
 
     #[test]
@@ -317,9 +595,46 @@ mod tests {
         let perms = vec![&env, symbol_short!("read")];
 
         client.grant_delegate(&owner, &delegate, &perms);
-        let before = env.events().all().len();
-
         client.revoke_delegate(&owner, &delegate);
-        assert!(env.events().all().len() > before);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 2);
+        assert_eq!(topic_action(&env, &events, 1), symbol_short!("dlg_rev"));
+    }
+
+    // ── Delegate count cap (#252) ─────────────────────────────────────────────
+
+    #[test]
+    fn test_too_many_delegates_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.budget().reset_unlimited();
+        let id = env.register_contract(None, MuxDelegation);
+        let client = MuxDelegationClient::new(&env, &id);
+        let owner = Address::generate(&env);
+        let perms = vec![&env, symbol_short!("read")];
+
+        for _ in 0..MAX_DELEGATES_PER_OWNER {
+            client.grant_delegate(&owner, &Address::generate(&env), &perms);
+        }
+
+        let result = client.try_grant_delegate(&owner, &Address::generate(&env), &perms);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_error_code_too_many_delegates() {
+        assert_eq!(MuxDelegationError::TooManyDelegates as u32, 6004);
+    }
+
+    // ── symbol_short length audit (#496) ─────────────────────────────────────
+
+    #[test]
+    fn test_symbol_short_lengths_within_limit() {
+        let tags = [symbol_short!("mux_dlg")];
+        let actions = [symbol_short!("dlg_grant"), symbol_short!("dlg_rev")];
+        for sym in tags.iter().chain(actions.iter()) {
+            assert!(sym.to_val().len() <= 8);
+        }
     }
 }

@@ -38,6 +38,7 @@ The factory contract manages the lifecycle of account instances:
 - **Maintains Registry** — Tracks all deployed accounts and their owners
 - **Enables Discovery** — Allows applications to locate a user's account
 - **Links Delegation State to Registry** — Accounts are registered on-chain so delegate-enabled contracts can discover account metadata through the shared registry
+- **Stores Account Metadata** — Associates version, description, and author information with each registered account
 
 #### Account Contract (`mux-account`)
 
@@ -171,7 +172,15 @@ Integration is planned for Phase 2 pending completion of `execute_with_session()
 
 ## Storage Layout
 
-### DataKey Variants
+### Account Factory DataKey Variants
+
+```rust
+DataKey::Accounts(owner)                    // Vec<Address> of deployed accounts per owner
+DataKey::AccountCount                       // Total accounts registered across all owners
+DataKey::Metadata(owner, account_address)   // AccountMetadata for a specific account
+```
+
+### Account Contract DataKey Variants
 
 ```rust
 DataKey::Owner                              // Account owner address
@@ -181,9 +190,22 @@ DataKey::GuardianSet                        // Vec<Guardian addresses>
 DataKey::Nonce                              // Transaction counter
 DataKey::SessionKey(owner, session_key)    // SessionKeyRecord
 DataKey::SessionKeyIndex(owner)             // Vec<session key addresses>
+DataKey::Metadata                           // Optional RegistryMeta for this account instance
 ```
 
 ### Record Structures
+
+#### Account Factory
+
+```rust
+struct AccountMetadata {
+  version: String,      // Semantic version string, e.g. "1.2.0"
+  description: String,  // Short human-readable description
+  author: String,       // Author or team identifier
+}
+```
+
+#### Account Contract
 
 ```rust
 struct SpendLimit {
@@ -209,11 +231,86 @@ struct SessionKeyRecord {
 struct Scope {
   method: Symbol,  // e.g., "pay", "transfer"
 }
+
+struct RegistryMeta {
+  name: String,         // Human-readable instance name
+  version: String,      // Semantic version string, e.g. "1.2.0"
+  description: String,  // Optional free-form notes
+}
 ```
 
 ## API Reference
 
-### Public Functions
+### Account Factory Public Functions
+
+#### `deploy_account(owner, account_address) -> Result<Address, Error>`
+
+Register a new account for the given owner.
+
+**Parameters:**
+- `owner` — Account owner (must be authenticated)
+- `account_address` — Address of the deployed account contract
+
+**Returns:** Ok with account address if successful, Err if unauthorized or invalid
+
+#### `deploy_account_with_metadata(owner, account_address, version, description, author) -> Result<Address, Error>`
+
+Register a new account for the given owner with associated metadata.
+
+**Parameters:**
+- `owner` — Account owner (must be authenticated)
+- `account_address` — Address of the deployed account contract
+- `version` — Semantic version string (e.g., "1.0.0"), max 32 characters
+- `description` — Human-readable description of the account, max 256 characters
+- `author` — Author or team identifier, max 64 characters
+
+**Returns:** Ok with account address if successful, Err if unauthorized or invalid
+
+**Errors:**
+- `Unauthorized` — Caller is not the owner
+- `InvalidAccount` — account_address equals owner
+- `TooManyAccounts` — Owner has reached the 64 account cap
+- `MetadataTooLarge` — Any metadata string exceeds its maximum length
+
+#### `get_account_metadata(owner, account_address) -> Result<AccountMetadata, Error>`
+
+Retrieve metadata for a specific registered account.
+
+**Parameters:**
+- `owner` — Account owner
+- `account_address` — Address of the account contract
+
+**Returns:** Ok with AccountMetadata if found, Err(MetadataNotFound) if not found
+
+#### `get_accounts(owner) -> Vec<Address>`
+
+Get all accounts registered for a given owner.
+
+**Parameters:**
+- `owner` — Account owner
+
+**Returns:** Vector of account addresses
+
+#### `account_count() -> u64`
+
+Get the total count of registered accounts across all owners.
+
+**Returns:** Total number of registered accounts
+
+### Account Contract Public Functions
+
+#### `set_metadata(meta) -> Result<(), Error>`
+
+Store registry-level metadata for this account instance. Owner only.
+
+**Parameters:**
+- `meta` — `RegistryMeta` with name, version, and description
+
+**Returns:** Ok if successful, Err if not initialized or unauthorized
+
+#### `get_metadata() -> Option<RegistryMeta>`
+
+Return the stored registry metadata, or `None` if not set.
 
 #### `register_session_key(owner, session_key, expires_at, scopes) -> Result<(), Error>`
 
@@ -261,6 +358,17 @@ Run tests with:
 ```bash
 cargo test --package mux-account
 ```
+
+## Usage Examples
+
+See [`examples/account-factory-usage.ts`](../examples/account-factory-usage.ts) for a complete TypeScript example demonstrating:
+
+- Deploying accounts with and without metadata
+- Retrieving accounts for an owner
+- Fetching account metadata
+- Getting total account count
+
+The example uses the TypeScript bindings from `@mux-protocol/contracts` and supports localnet, testnet, and mainnet environments.
 
 ## Future Enhancements
 

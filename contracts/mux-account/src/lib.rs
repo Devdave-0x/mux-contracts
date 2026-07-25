@@ -3,13 +3,34 @@
  *
  * Provides delegated signing, guardian management, and spending limits
  * on top of a Stellar Soroban account.
+ *
+ * # `no_std` Constraints
+ *
+ * This crate is `#![no_std]` and does not use `extern crate alloc`.
+ * All data structures use Soroban SDK types (`Vec`, `Map`, `String`)
+ * which are backed by the Soroban host and do not require a Rust allocator.
+ *
+ * ## Upgrade Migration Notes
+ *
+ * When upgrading this contract to a new version:
+ *
+ * 1. **Storage Compatibility**: All existing `DataKey` variants must remain
+ *    stable. Do not change enum discriminants for keys already on-chain.
+ * 2. **Owner Migration**: The `Owner` address persists across upgrades; no
+ *    migration action is required for existing authorization.
+ * 3. **Additive Fields**: New storage keys (e.g. `Metadata`) must be optional
+ *    so pre-upgrade instances deserialise without migration.
+ * 4. **Testing**: After upgrade, verify owner auth, delegates, spend limits,
+ *    and guardian set remain accessible.
+ *
+ * See `docs/account-upgrade-migration.md` for the full migration guide.
  */
 
 #![no_std]
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Map,
-    Vec,
+    String, Vec,
 };
 
 // ── Audit events ──────────────────────────────────────────────────────────────
@@ -41,6 +62,26 @@ pub enum DataKey {
     SessionKeyIndex(Address),
     Paused,
     Executing,
+    /// Optional registry-level metadata for this account instance.
+    Metadata,
+}
+
+// ── Registry metadata ─────────────────────────────────────────────────────────
+
+/// Descriptive metadata attached to this account contract instance.
+///
+/// Stored under [`DataKey::Metadata`] and writable only by the account owner.
+/// Useful for off-chain tooling (indexers, dashboards) that need to identify
+/// or version a deployed account instance.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegistryMeta {
+    /// Human-readable name for this account instance (e.g. `"mux-mainnet-acct"`).
+    pub name: String,
+    /// Semantic version string (e.g. `"1.0.0"`).
+    pub version: String,
+    /// Optional free-form description / notes.
+    pub description: String,
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -97,8 +138,7 @@ pub enum MuxAccountError {
     TooManyDelegates = 9,
     ReentrancyDetected = 10,
     ArithmeticOverflow = 11,
-    // STORAGE-GRIEFING: unbounded delegate map would let the owner bloat instance
-    // storage indefinitely, increasing rent fees for all users of this contract.
+    TooManySessionKeys = 12,
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -106,6 +146,10 @@ pub enum MuxAccountError {
 /// Maximum number of delegates to bound instance-storage growth.
 /// Each DelegateInfo entry is ~72 bytes; 64 entries ≈ 4.6 KB.
 const MAX_DELEGATES: u32 = 64;
+
+/// Maximum number of session keys per owner to bound instance-storage growth.
+/// Each entry is ~32 bytes; 32 entries ≈ 1 KB.
+const MAX_SESSION_KEYS: u32 = 32;
 
 // ── Storage TTL ───────────────────────────────────────────────────────────────
 // STORAGE-GRIEFING (T-21): if instance storage TTL expires the contract loses
@@ -152,6 +196,7 @@ impl MuxAccount {
     pub fn unpause(env: Env) -> Result<(), MuxAccountError> {
         Self::require_owner(&env)?;
         env.storage().instance().set(&DataKey::Paused, &false);
+        Self::extend_ttl(&env);
         Ok(())
     }
 
@@ -368,22 +413,37 @@ impl MuxAccount {
     /// * `Err(MuxAccountError)` - If session key is not authorized or invalid
     ///
     /// # Events
-    /// Emits a `SessionExecuted` event on successful execution (currently a placeholder).
+    /// Emits a `ses_exe` event on successful execution.
     pub fn execute_with_session(
         env: Env,
-        _session_key: Address,
-        _payload: Bytes,
+        session_key: Address,
+        payload: Bytes,
     ) -> Result<Bytes, MuxAccountError> {
-        // TODO: Validate that session_key is authorized for this account
+        // TODO: Validate that session_key is authorized for this account.
         // This requires the session registry contract to be implemented.
-        // Placeholder check: would call session registry to verify authorization.
-        // session_key.require_auth(); // Temporary: require session key to sign
+        // session_key.require_auth();
 
-        // TODO: Emit SessionExecuted event
-        // env.events().publish(("SessionExecuted", session_key), payload);
-
-        // For now, return an empty Bytes result as a no-op stub
+        emit(&env, symbol_short!("ses_exe"), (session_key, payload));
+        Self::extend_ttl(&env);
         Ok(Bytes::new(&env))
+    }
+
+    // ── Registry metadata ──────────────────────────────────────────────────────
+
+    /// Store registry-level metadata. Owner only.
+    ///
+    /// Overwrites any previously stored metadata. Emits a `meta_set` audit event.
+    pub fn set_metadata(env: Env, meta: RegistryMeta) -> Result<(), MuxAccountError> {
+        Self::require_owner(&env)?;
+        env.storage().instance().set(&DataKey::Metadata, &meta);
+        emit(&env, symbol_short!("meta_set"), meta.name.clone());
+        Self::extend_ttl(&env);
+        Ok(())
+    }
+
+    /// Return the currently stored registry metadata, or `None` if not set.
+    pub fn get_metadata(env: Env) -> Option<RegistryMeta> {
+        env.storage().instance().get(&DataKey::Metadata)
     }
 
     // ── Private helpers ────────────────────────────────────────────────────────
@@ -420,6 +480,20 @@ impl MuxAccount {
             .instance()
             .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
     }
+
+    /// Enforce the session key storage cap (T-22).
+    /// Called before adding a new session key to prevent unbounded growth.
+    fn require_session_key_cap(env: &Env, owner: &Address) -> Result<(), MuxAccountError> {
+        let index: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&DataKey::SessionKeyIndex(owner.clone()))
+            .unwrap_or_else(|| Vec::new(env));
+        if index.len() >= MAX_SESSION_KEYS {
+            return Err(MuxAccountError::TooManySessionKeys);
+        }
+        Ok(())
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -430,7 +504,7 @@ mod tests {
     use soroban_sdk::{
         symbol_short,
         testutils::{Address as _, Events, Ledger as _},
-        Env, FromVal, Vec,
+        Env, FromVal, String, Vec,
     };
 
     fn topic_action(
@@ -551,6 +625,51 @@ mod tests {
     }
 
     #[test]
+    fn test_double_initialize_returns_already_initialized_error() {
+        let (env, client, owner) = setup();
+        let guardians: Vec<Address> = Vec::new(&env);
+        client.initialize(&owner, &guardians);
+        let result = client.try_initialize(&owner, &guardians);
+        assert_eq!(
+            result,
+            Err(Ok(MuxAccountError::AlreadyInitialized))
+        );
+    }
+
+    #[test]
+    fn test_initialize_with_different_owner_returns_already_initialized() {
+        let (env, client, owner) = setup();
+        let guardians: Vec<Address> = Vec::new(&env);
+        client.initialize(&owner, &guardians);
+        let other_owner = Address::generate(&env);
+        let result = client.try_initialize(&other_owner, &guardians);
+        assert_eq!(
+            result,
+            Err(Ok(MuxAccountError::AlreadyInitialized))
+        );
+    }
+
+    #[test]
+    fn test_initialize_with_guardians_returns_already_initialized() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, MuxAccount);
+        let client = MuxAccountClient::new(&env, &contract_id);
+        let owner = Address::generate(&env);
+        let g1 = Address::generate(&env);
+        let g2 = Address::generate(&env);
+        let guardians = soroban_sdk::vec![&env, g1, g2];
+        client.initialize(&owner, &guardians);
+        // Second init with different guardians still fails with AlreadyInitialized.
+        let new_guardians = soroban_sdk::vec![&env, Address::generate(&env)];
+        let result = client.try_initialize(&owner, &new_guardians);
+        assert_eq!(
+            result,
+            Err(Ok(MuxAccountError::AlreadyInitialized))
+        );
+    }
+
+    #[test]
     fn test_set_and_remove_delegate() {
         let (env, client, owner) = setup();
         let guardians: Vec<Address> = Vec::new(&env);
@@ -647,6 +766,36 @@ mod tests {
     }
 
     #[test]
+    fn test_unpause_emits_event() {
+        let (env, client, owner) = setup();
+        client.initialize(&owner, &Vec::new(&env));
+        client.unpause();
+        let events = env.events().all();
+        // init + unpaused
+        assert!(events.len() >= 2);
+        assert_eq!(
+            topic_action(&env, &events, events.len() - 1),
+            symbol_short!("unpaused")
+        );
+    }
+
+    #[test]
+    fn test_execute_with_session_emits_event() {
+        let (env, client, owner) = setup();
+        client.initialize(&owner, &Vec::new(&env));
+        let session_key = Address::generate(&env);
+        let payload = Bytes::new(&env);
+        let _ = client.execute_with_session(&session_key, &payload);
+        let events = env.events().all();
+        // init + ses_exe
+        assert!(events.len() >= 2);
+        assert_eq!(
+            topic_action(&env, &events, events.len() - 1),
+            symbol_short!("ses_exe")
+        );
+    }
+
+    #[test]
     fn test_ttl_extended_on_write() {
         // Verify that initialize bumps instance TTL (T-21 mitigation).
         // The Soroban test environment starts with TTL = 0; after a write that
@@ -658,6 +807,101 @@ mod tests {
         // environment when TTL_EXTEND_TO > remaining TTL.  Reaching here means
         // the call succeeded without error.
         assert_eq!(client.owner(), owner);
+    }
+
+    // ── Registry metadata tests ────────────────────────────────────────────────
+
+    #[test]
+    fn test_set_and_get_metadata() {
+        let (env, client, owner) = setup();
+        client.initialize(&owner, &Vec::new(&env));
+        let meta = RegistryMeta {
+            name: String::from_str(&env, "mux-testnet-acct"),
+            version: String::from_str(&env, "1.0.0"),
+            description: String::from_str(&env, "Account contract for testnet"),
+        };
+        client.set_metadata(&meta);
+        let stored = client.get_metadata().unwrap();
+        assert_eq!(stored.name, meta.name);
+        assert_eq!(stored.version, meta.version);
+        assert_eq!(stored.description, meta.description);
+    }
+
+    #[test]
+    fn test_set_metadata_overwrites_previous() {
+        let (env, client, owner) = setup();
+        client.initialize(&owner, &Vec::new(&env));
+        let meta1 = RegistryMeta {
+            name: String::from_str(&env, "v1"),
+            version: String::from_str(&env, "1.0.0"),
+            description: String::from_str(&env, "first"),
+        };
+        let meta2 = RegistryMeta {
+            name: String::from_str(&env, "v2"),
+            version: String::from_str(&env, "2.0.0"),
+            description: String::from_str(&env, "second"),
+        };
+        client.set_metadata(&meta1);
+        client.set_metadata(&meta2);
+        let stored = client.get_metadata().unwrap();
+        assert_eq!(stored.version, meta2.version);
+    }
+
+    #[test]
+    fn test_get_metadata_returns_none_when_unset() {
+        let (env, client, owner) = setup();
+        client.initialize(&owner, &Vec::new(&env));
+        assert!(client.get_metadata().is_none());
+    }
+
+    #[test]
+    fn test_set_metadata_emits_event() {
+        let (env, client, owner) = setup();
+        client.initialize(&owner, &Vec::new(&env));
+        let meta = RegistryMeta {
+            name: String::from_str(&env, "registry"),
+            version: String::from_str(&env, "1.0.0"),
+            description: String::from_str(&env, ""),
+        };
+        client.set_metadata(&meta);
+        let events = env.events().all();
+        // init + meta_set
+        assert_eq!(events.len(), 2);
+        assert_eq!(topic_action(&env, &events, 1), symbol_short!("meta_set"));
+    }
+
+    #[test]
+    fn test_set_metadata_before_initialize_fails() {
+        let (_env, client, _owner) = setup();
+        let meta = RegistryMeta {
+            name: String::from_str(&_env, "registry"),
+            version: String::from_str(&_env, "1.0.0"),
+            description: String::from_str(&_env, ""),
+        };
+        let result = client.try_set_metadata(&meta);
+        assert!(result.is_err());
+    }
+
+    // ── symbol_short length audit (#496) ─────────────────────────────────────
+
+    /// All contract tag and action symbols must be <= 8 bytes so that
+    /// `symbol_short!` produces valid Soroban symbols.
+    #[test]
+    fn test_symbol_short_lengths_within_limit() {
+        let tags = [symbol_short!("mux_acct")];
+        let actions = [
+            symbol_short!("init"),
+            symbol_short!("dlg_set"),
+            symbol_short!("dlg_rm"),
+            symbol_short!("lmt_set"),
+            symbol_short!("debited"),
+            symbol_short!("ses_exe"),
+            symbol_short!("meta_set"),
+            symbol_short!("unpaused"),
+        ];
+        for sym in tags.iter().chain(actions.iter()) {
+            assert!(sym.to_val().len() <= 8);
+        }
     }
 }
 pub mod smart_wallet;

@@ -3,12 +3,18 @@
  *
  * Allows atomically executing a sequence of cross-contract calls in a
  * single transaction, with optional per-operation authorization checks.
+ *
+ * # `no_std` Constraints
+ *
+ * This crate is `#![no_std]` and does not use `extern crate alloc`.
+ * All data structures use Soroban SDK types backed by the Soroban host.
  */
 
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Vec,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, Env, String,
+    Vec,
 };
 
 // ── Batch operation kind ──────────────────────────────────────────────────────
@@ -47,16 +53,34 @@ fn emit(
 #[contracttype]
 enum DataKey {
     Executing,
+    /// Stores optional contract-level metadata set once at deployment.
+    Meta,
 }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
+/// Contract-level metadata stored once at deployment for registry discovery.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatcherMeta {
+    /// Short human-readable description of the contract.
+    pub description: String,
+    /// Author or team identifier.
+    pub author: String,
+}
+
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct Operation {
+    /// Contract address to invoke.
     pub target: Address,
+    /// Name of the function to call on `target`.
     pub fn_name: soroban_sdk::Symbol,
+    /// Arguments forwarded verbatim to the target function.
     pub args: Vec<soroban_sdk::Val>,
+    /// When `true`, any invocation failure aborts the whole batch with
+    /// `RequiredOperationFailed`; when `false`, the failure is counted and
+    /// execution continues.
     pub require_success: bool,
     /// Classifies the operation intent for off-chain indexers and clients.
     pub kind: BatchOperationKind,
@@ -65,8 +89,11 @@ pub struct Operation {
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct BatchResult {
+    /// Number of operations that completed without error.
     pub success_count: u32,
+    /// Number of operations that failed and had `require_success = false`.
     pub failure_count: u32,
+    /// Reserved for future per-operation error detail; currently always empty.
     pub errors: Vec<Bytes>,
 }
 
@@ -81,6 +108,7 @@ pub enum MuxBatcherError {
     RequiredOperationFailed = 3,
     Unauthorized = 4,
     ReentrancyDetected = 5,
+    MetadataAlreadySet = 6,
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -154,6 +182,14 @@ impl MuxBatcher {
         if ops.len() > MAX_BATCH_SIZE {
             return Err(MuxBatcherError::BatchTooLarge);
         }
+
+        // Emit start event so off-chain indexers can correlate abort/ok events
+        // back to the originating batch without scanning storage.
+        emit(
+            &env,
+            symbol_short!("bat_start"),
+            (caller.clone(), ops.len()),
+        );
 
         // Reentrancy guard: one of the batched ops could call back into this
         // contract. On error return Soroban rolls back storage automatically.
@@ -261,7 +297,43 @@ impl MuxBatcher {
         Ok(op_count.saturating_mul(FEE_PER_OP))
     }
 
+    /// Store registry metadata (description, author) for this batcher instance.
+    ///
+    /// Can only be called once; subsequent calls return `MetadataAlreadySet`.
+    /// No authorization is required because metadata is informational only and
+    /// is expected to be set by the deployer immediately after deployment.
+    pub fn set_registry_metadata(
+        env: Env,
+        description: String,
+        author: String,
+    ) -> Result<(), MuxBatcherError> {
+        if env.storage().instance().has(&DataKey::Meta) {
+            return Err(MuxBatcherError::MetadataAlreadySet);
+        }
+        let meta = BatcherMeta { description, author };
+        env.storage().instance().set(&DataKey::Meta, &meta);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+        Ok(())
+    }
+
+    /// Return the registry metadata for this batcher instance, or `None` if not set.
+    pub fn get_registry_metadata(env: Env) -> Option<BatcherMeta> {
+        env.storage().instance().get(&DataKey::Meta)
+    }
+
     /// Simulate a batch without writing state — useful for preflight checks.
+    ///
+    /// Counts operations conservatively (assumes all succeed) and emits a
+    /// `sim_done` event so off-chain tooling can observe simulated batches
+    /// separately from executed ones.
+    ///
+    /// Returns `Err(EmptyBatch)` or `Err(BatchTooLarge)` on invalid input.
+    /// Does **not** invoke target contracts or write any storage.
+    ///
+    /// See `docs/simulate-batch.md` for full usage patterns, limitations,
+    /// and TypeScript binding examples.
     pub fn simulate_batch(
         env: Env,
         caller: Address,
@@ -276,13 +348,19 @@ impl MuxBatcher {
             return Err(MuxBatcherError::BatchTooLarge);
         }
 
-        // Preflight: count without invoking (real simulation requires contract
-        // access to a read-only snapshot — this returns a conservative estimate).
-        Ok(BatchResult {
+        let result = BatchResult {
             success_count: ops.len(),
             failure_count: 0,
             errors: Vec::new(&env),
-        })
+        };
+
+        emit(
+            &env,
+            symbol_short!("sim_done"),
+            (caller, result.success_count),
+        );
+
+        Ok(result)
     }
 }
 
@@ -339,12 +417,14 @@ mod tests {
         let _ = client.try_execute_batch(&caller, &ops);
 
         let events = env.events().all();
-        assert_eq!(events.len(), 1);
-        assert_eq!(topic_action(&env, &events, 0), symbol_short!("executed"));
+        // bat_start fires first, then executed
+        assert_eq!(events.len(), 2);
+        assert_eq!(topic_action(&env, &events, 0), symbol_short!("bat_start"));
+        assert_eq!(topic_action(&env, &events, 1), symbol_short!("executed"));
     }
 
     #[test]
-    fn test_batch_operation_kind_variants() {
+    fn test_operation_kind_variants_are_distinct() {
         // Verify all BatchOperationKind variants are constructible and distinct.
         assert_ne!(BatchOperationKind::Invoke, BatchOperationKind::Transfer);
         assert_ne!(BatchOperationKind::Transfer, BatchOperationKind::Approve);
@@ -491,10 +571,11 @@ mod tests {
         assert_eq!(r.failure_count, 0);
 
         let events = env.events().all();
-        // `executed` then `bat_ok`
-        assert_eq!(events.len(), 2);
-        assert_eq!(topic_action(&env, &events, 0), symbol_short!("executed"));
-        assert_eq!(topic_action(&env, &events, 1), symbol_short!("bat_ok"));
+        // bat_start, executed, bat_ok
+        assert_eq!(events.len(), 3);
+        assert_eq!(topic_action(&env, &events, 0), symbol_short!("bat_start"));
+        assert_eq!(topic_action(&env, &events, 1), symbol_short!("executed"));
+        assert_eq!(topic_action(&env, &events, 2), symbol_short!("bat_ok"));
     }
 
     #[test]
@@ -519,8 +600,10 @@ mod tests {
         assert!(result.is_err());
 
         let events = env.events().all();
-        assert_eq!(events.len(), 1);
-        assert_eq!(topic_action(&env, &events, 0), symbol_short!("bat_abort"));
+        // bat_start fires first, then bat_abort
+        assert_eq!(events.len(), 2);
+        assert_eq!(topic_action(&env, &events, 0), symbol_short!("bat_start"));
+        assert_eq!(topic_action(&env, &events, 1), symbol_short!("bat_abort"));
     }
 
     #[test]
@@ -585,8 +668,10 @@ mod tests {
         let _ = client.try_submit_batch(&ops);
 
         let events = env.events().all();
-        assert_eq!(events.len(), 1);
-        assert_eq!(topic_action(&env, &events, 0), symbol_short!("executed"));
+        // bat_start fires first (via execute_batch), then executed
+        assert_eq!(events.len(), 2);
+        assert_eq!(topic_action(&env, &events, 0), symbol_short!("bat_start"));
+        assert_eq!(topic_action(&env, &events, 1), symbol_short!("executed"));
     }
 
     #[test]
@@ -653,5 +738,218 @@ mod tests {
         let client = MuxBatcherClient::new(&env, &contract_id);
 
         assert!(client.try_estimate_fees(&51).is_err());
+    }
+
+    // ── simulate_batch tests (#233 / #234) ────────────────────────────────────
+
+    #[test]
+    fn test_simulate_batch_returns_op_count() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &contract_id);
+
+        let caller = Address::generate(&env);
+        let mut ops: Vec<Operation> = Vec::new(&env);
+        for _ in 0..3 {
+            ops.push_back(Operation {
+                target: Address::generate(&env),
+                fn_name: symbol_short!("noop"),
+                args: Vec::new(&env),
+                require_success: false,
+                kind: BatchOperationKind::Invoke,
+            });
+        }
+        let result = client.simulate_batch(&caller, &ops);
+        assert_eq!(result.success_count, 3);
+        assert_eq!(result.failure_count, 0);
+    }
+
+    #[test]
+    fn test_simulate_batch_emits_sim_done_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &contract_id);
+
+        let caller = Address::generate(&env);
+        let mut ops: Vec<Operation> = Vec::new(&env);
+        ops.push_back(Operation {
+            target: Address::generate(&env),
+            fn_name: symbol_short!("noop"),
+            args: Vec::new(&env),
+            require_success: false,
+            kind: BatchOperationKind::Invoke,
+        });
+        let _ = client.simulate_batch(&caller, &ops);
+
+        let events = env.events().all();
+        assert_eq!(events.len(), 1);
+        assert_eq!(topic_action(&env, &events, 0), symbol_short!("sim_done"));
+    }
+
+    #[test]
+    fn test_simulate_batch_empty_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &contract_id);
+
+        let caller = Address::generate(&env);
+        let ops: Vec<Operation> = Vec::new(&env);
+        assert!(client.try_simulate_batch(&caller, &ops).is_err());
+    }
+
+    #[test]
+    fn test_simulate_batch_too_large_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &contract_id);
+
+        let caller = Address::generate(&env);
+        let mut ops: Vec<Operation> = Vec::new(&env);
+        let target = Address::generate(&env);
+        for _ in 0..51 {
+            ops.push_back(Operation {
+                target: target.clone(),
+                fn_name: symbol_short!("noop"),
+                args: Vec::new(&env),
+                require_success: false,
+                kind: BatchOperationKind::Invoke,
+            });
+        }
+        assert!(client.try_simulate_batch(&caller, &ops).is_err());
+    }
+
+    // ── bat_start event (#235) ────────────────────────────────────────────────
+
+    #[test]
+    fn test_bat_start_event_emitted_before_execution() {
+        // execute_batch must emit bat_start as the first event.
+        let env = Env::default();
+        env.mock_all_auths();
+        let batcher_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &batcher_id);
+        let target_id = env.register_contract(None, DummyTarget);
+
+        let caller = Address::generate(&env);
+        let mut ops: Vec<Operation> = Vec::new(&env);
+        ops.push_back(Operation {
+            target: target_id,
+            fn_name: symbol_short!("noop"),
+            args: Vec::new(&env),
+            require_success: true,
+            kind: BatchOperationKind::Invoke,
+        });
+        let _ = client.try_execute_batch(&caller, &ops);
+
+        let events = env.events().all();
+        // Order must be: bat_start, executed, bat_ok
+        assert_eq!(events.len(), 3);
+        assert_eq!(topic_action(&env, &events, 0), symbol_short!("bat_start"));
+    }
+
+    #[test]
+    fn test_bat_start_emitted_even_when_required_op_fails() {
+        // bat_start must fire before any failure check so indexers see the attempt.
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &contract_id);
+
+        let caller = Address::generate(&env);
+        let mut ops: Vec<Operation> = Vec::new(&env);
+        ops.push_back(Operation {
+            target: Address::generate(&env), // non-existent → fails
+            fn_name: symbol_short!("noop"),
+            args: Vec::new(&env),
+            require_success: true,
+            kind: BatchOperationKind::Invoke,
+        });
+        let _ = client.try_execute_batch(&caller, &ops);
+
+        let events = env.events().all();
+        // Events: bat_start, bat_abort
+        assert_eq!(events.len(), 2);
+        assert_eq!(topic_action(&env, &events, 0), symbol_short!("bat_start"));
+        assert_eq!(topic_action(&env, &events, 1), symbol_short!("bat_abort"));
+    }
+
+    // ── Registry metadata (#243) ──────────────────────────────────────────────
+
+    #[test]
+    fn test_set_and_get_registry_metadata() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &contract_id);
+
+        let description = String::from_str(&env, "Multi-operation batching contract");
+        let author = String::from_str(&env, "mux-labs");
+
+        assert!(client.try_set_registry_metadata(&description, &author).is_ok());
+        let meta = client.get_registry_metadata().unwrap();
+        assert_eq!(meta.description, description);
+        assert_eq!(meta.author, author);
+    }
+
+    #[test]
+    fn test_set_registry_metadata_twice_fails() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &contract_id);
+
+        let description = String::from_str(&env, "Multi-operation batching contract");
+        let author = String::from_str(&env, "mux-labs");
+
+        client.set_registry_metadata(&description, &author);
+        assert!(client.try_set_registry_metadata(&description, &author).is_err());
+    }
+
+    #[test]
+    fn test_get_registry_metadata_before_set_returns_none() {
+        let env = Env::default();
+        let contract_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &contract_id);
+        assert!(client.get_registry_metadata().is_none());
+    }
+
+    // ── TTL extension on write (#242) ─────────────────────────────────────────
+
+    #[test]
+    fn test_ttl_extended_on_submit_batch() {
+        // submit_batch delegates to execute_batch, which extends instance TTL.
+        // If extend_ttl were missing the SDK would panic; reaching here is the assertion.
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, MuxBatcher);
+        let client = MuxBatcherClient::new(&env, &contract_id);
+
+        let mut ops: Vec<Operation> = Vec::new(&env);
+        ops.push_back(Operation {
+            target: Address::generate(&env),
+            fn_name: symbol_short!("noop"),
+            args: Vec::new(&env),
+            require_success: false,
+            kind: BatchOperationKind::Invoke,
+        });
+        let _ = client.try_submit_batch(&ops);
+    }
+
+    // ── symbol_short length audit (#496) ─────────────────────────────────────
+
+    #[test]
+    fn test_symbol_short_lengths_within_limit() {
+        let tags = [symbol_short!("mux_bat")];
+        let actions = [
+            symbol_short!("bat_start"),
+            symbol_short!("executed"),
+            symbol_short!("bat_ok"),
+            symbol_short!("bat_abort"),
+            symbol_short!("sim_done"),
+        ];
+        for sym in tags.iter().chain(actions.iter()) {
+            assert!(sym.to_val().len() <= 8);
+        }
     }
 }

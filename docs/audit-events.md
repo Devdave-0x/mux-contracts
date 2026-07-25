@@ -3,6 +3,9 @@
 **Version:** 0.1.0  
 **Status:** Living document — update whenever a new event is added or an existing one changes.
 
+> **Conventions:** Topic layout, naming rules, and TypeScript filter notes are defined in
+> [event-topic-conventions.md](event-topic-conventions.md). This file is the per-contract catalog.
+
 ---
 
 ## Overview
@@ -21,6 +24,8 @@ topics[1]  action        Symbol  e.g. "init", "dlg_set", "role_grt"
 
 The `data` field carries action-specific payload encoded as a Soroban `Val`.
 
+See [event-topic-conventions.md](event-topic-conventions.md) for naming rules, the full tag table, and RPC filter examples.
+
 ---
 
 ## mux-account events
@@ -30,10 +35,25 @@ Contract tag: `mux_acct`
 | Action | Trigger | Data payload |
 |---|---|---|
 | `init` | `initialize` succeeds | `owner: Address` |
+| `unpaused` | `unpause` succeeds | `()` |
 | `dlg_set` | `set_delegate` succeeds | `(delegate: Address, expiry_ledger: u32, can_spend: bool)` |
 | `dlg_rm` | `remove_delegate` succeeds | `delegate: Address` |
 | `lmt_set` | `set_spend_limit` succeeds | `(asset: Address, amount: i128, period_ledgers: u32)` |
 | `debited` | `debit_spend` succeeds | `(asset: Address, spend: i128)` |
+| `ses_exe` | `execute_with_session` succeeds | `(session_key: Address, payload: Bytes)` |
+
+---
+
+## mux-account-factory events
+
+Contract tag: `mux_fac`
+
+| Action | Trigger | Data payload |
+|---|---|---|
+| `deployed` | `deploy_account` or `deploy_account_with_metadata` succeeds | `(owner: Address, account_address: Address)` |
+| `meta_set` | `deploy_account_with_metadata` succeeds | `(owner: Address, account_address: Address, version: String)` |
+
+> `get_accounts`, `account_count`, and `get_account_metadata` are read-only and emit no events.
 
 ---
 
@@ -54,6 +74,17 @@ Contract tag: `mux_perm`
 
 ---
 
+## mux-delegation events
+
+Contract tag: `mux_dlg`
+
+| Action | Trigger | Data payload |
+|---|---|---|
+| `dlg_grant` | `grant_delegate` succeeds | `(owner: Address, delegate: Address)` |
+| `dlg_rev` | `revoke_delegate` succeeds | `(owner: Address, delegate: Address)` |
+
+---
+
 ## mux-batcher events
 
 Contract tag: `mux_bat`
@@ -64,6 +95,19 @@ Contract tag: `mux_bat`
 | `bat_ok` | `execute_batch` completes with zero failures | `(caller: Address, success_count: u32)` |
 
 > `simulate_batch` does not emit events — it is a read-only preflight and writes no state.
+
+---
+
+## mux-wallet-registry events
+
+Contract tag: `mux_wreg`
+
+| Action | Trigger | Data payload |
+|---|---|---|
+| `init` | `initialize` succeeds | `owner: Address` |
+| `wlt_reg` | `register_wallet` succeeds (new entry or overwrite) | `(name: Symbol, wallet: Address)` |
+
+> `get_wallet` is read-only and emits no events.
 
 ---
 
